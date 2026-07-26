@@ -1,2 +1,16 @@
 ATC_Sim_LSL/
-Data_Harmonization/data/
+/Data_Harmonization/data/
+Data_Harmonization/harmonize/output/
+
+# Python build and development artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.idea/
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+.venv-*/
+
+# macOS metadata
+.DS_Store
