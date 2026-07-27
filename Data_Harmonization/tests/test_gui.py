@@ -1,17 +1,22 @@
 import pandas as pd
 
 from harmonize.gui import (
+    HarmonizeGUI,
     configuration_filepath,
     dataset_listing,
     dataset_files_in,
     display_sampling_measure,
     event_sampling_measure,
     export_filename,
+    first_timestamp_for_variable,
     extracted_variables,
     frequency_summary,
     infer_source,
+    infer_subject_session,
     is_enabled,
     sample_frequency,
+    session_alignment_groups,
+    time_scale_choices,
     variable_frequencies,
 )
 
@@ -41,6 +46,44 @@ def test_source_is_inferred_from_data_folder():
     assert infer_source("/project/data/UFA_Data/session.json") == "ufa"
     assert infer_source("/project/data/Varjo Data/gaze.csv") == "varjo"
     assert infer_source("/project/data/ANT-Data/physiology.csv") == "ant"
+
+
+def test_subject_and_session_are_inferred_from_bids_path():
+    assert infer_subject_session(
+        "/project/data/sub-007/ses-02/ufa/recording.json"
+    ) == ("007", "02")
+
+
+def test_date_is_a_provisional_session_when_bids_entities_are_missing():
+    assert infer_subject_session(
+        "/project/data/UFA_Data/2026-07-23_150320-KAAC.json"
+    ) == ("unknown", "20260723")
+
+
+def test_temporal_alignment_groups_do_not_cross_sessions():
+    entities = {
+        ("ufa", "ufa-1.json"): ("007", "01"),
+        ("varjo", "gaze-1.csv"): ("007", "01"),
+        ("ufa", "ufa-2.json"): ("007", "02"),
+    }
+
+    assert session_alignment_groups(entities) == {
+        ("007", "01"): [("ufa", "ufa-1.json"), ("varjo", "gaze-1.csv")],
+        ("007", "02"): [("ufa", "ufa-2.json")],
+    }
+
+
+def test_legacy_configuration_gets_subject_and_session_columns():
+    app = object.__new__(HarmonizeGUI)
+    app.columns = ["enabled", "source", "filepath"]
+    app.rows = [
+        ["true", "ufa", "data/UFA_Data/2026-07-23_150320-KAAC.json"]
+    ]
+
+    app._ensure_entity_columns()
+
+    assert app.columns == ["enabled", "subject", "session", "source", "filepath"]
+    assert app.rows[0][1:3] == ["unknown", "20260723"]
 
 
 def test_project_dataset_paths_are_relative(tmp_path):
@@ -119,4 +162,32 @@ def test_dataset_folder_scan_is_recursive_and_filters_file_types(tmp_path):
 def test_export_filename_is_unique_and_filesystem_safe():
     assert export_filename("UFA", "data/UFA Data/session 1.json", "frames / speed") == (
         "UFA__session_1__frames_speed.csv"
+    )
+
+
+def test_time_scale_choices_stop_at_artifact_level():
+    artifacts = {
+        ("ufa", "data/UFA.json"): {
+            "frames": pd.DataFrame({"time": [0.0, 0.5], "speed": [1, 2]}),
+            "constants": pd.Series({"airport": "KAAC"}),
+        },
+        ("ufa", "data/UFA-other.json"): {
+            "frames": pd.DataFrame({"time": [0.0, 1.0], "speed": [1, 2]}),
+        },
+    }
+
+    assert time_scale_choices(artifacts) == ["ufa/frames"]
+
+
+def test_first_timestamp_is_reported_for_a_variable():
+    artifacts = {
+        ("ufa", "data/UFA.json"): {
+            "frames": pd.DataFrame(
+                {"time": [1_647_597_600, 1_647_597_601], "speed": [1, 2]}
+            )
+        }
+    }
+
+    assert first_timestamp_for_variable(artifacts, "ufa", "frames / speed") == (
+        "2022-03-18 10:00:00"
     )

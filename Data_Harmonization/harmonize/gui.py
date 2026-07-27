@@ -24,7 +24,7 @@ else:
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIGS_DIR = PROJECT_DIR / "configs"
-DEFAULT_COLUMNS = ("enabled", "source", "filepath")
+DEFAULT_COLUMNS = ("enabled", "subject", "session", "source", "filepath")
 ACTION_COLUMN = "__load__"
 TRUE_VALUES = {"1", "true", "yes", "on", "enabled", "✓", "✔"}
 LOADERS = {
@@ -244,6 +244,53 @@ def infer_source(path: str | Path) -> str:
     return fallback.replace("-", "_").replace(" ", "_")
 
 
+def infer_subject_session(path: str | Path) -> tuple[str, str]:
+    """Infer BIDS-compatible subject and session labels from a dataset path."""
+    path = Path(path)
+    searchable_parts = [*path.parts, path.stem]
+
+    def match_entity(patterns: tuple[str, ...]) -> str:
+        for part in reversed(searchable_parts):
+            for pattern in patterns:
+                match = re.search(pattern, part, flags=re.IGNORECASE)
+                if match:
+                    return re.sub(r"[^A-Za-z0-9]+", "", match.group(1))
+        return ""
+
+    subject = match_entity(
+        (
+            r"(?:^|[_\-. ])sub-([A-Za-z0-9]+)",
+            r"(?:^|[_\-. ])subject[_\-. ]*([A-Za-z0-9]+)",
+            r"(?:^|[_\-. ])participant[_\-. ]*([A-Za-z0-9]+)",
+        )
+    )
+    session = match_entity(
+        (
+            r"(?:^|[_\-. ])ses-([A-Za-z0-9]+)",
+            r"(?:^|[_\-. ])session[_\-. ]*([A-Za-z0-9]+)",
+        )
+    )
+    if not session:
+        for part in reversed(searchable_parts):
+            date = re.search(r"((?:19|20)\d{2})[-_]?(\d{2})[-_]?(\d{2})", part)
+            if date:
+                session = "".join(date.groups())
+                break
+
+    # These are conspicuous placeholders, not claims about the source data.
+    return subject or "unknown", session or "unknown"
+
+
+def session_alignment_groups(
+    dataset_entities: dict[tuple[str, str], tuple[str, str]],
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Group loaded source files by the subject/session alignment boundary."""
+    groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for dataset, entities in dataset_entities.items():
+        groups.setdefault(entities, []).append(dataset)
+    return groups
+
+
 def configuration_filepath(path: str | Path) -> str:
     """Use a portable project-relative path when the dataset is in the project."""
     path = Path(path).expanduser().resolve()
@@ -269,6 +316,65 @@ def export_filename(source: str, filepath: str, artifact_name: str) -> str:
     parts = (source, stem, artifact_name)
     safe_parts = [re.sub(r"[^A-Za-z0-9_.-]+", "_", str(part)) for part in parts]
     return "__".join(safe_parts) + ".csv"
+
+
+def time_scale_choices(
+    loaded_artifacts: dict[tuple[str, str], dict[str, Any]]
+) -> list[str]:
+    """Return unique source/artifact choices that have a usable time axis."""
+    choices: set[str] = set()
+    for (source, _filepath), artifacts in loaded_artifacts.items():
+        for artifact_name, artifact in artifacts.items():
+            if any(
+                frequency != "session"
+                for _variable, frequency in variable_frequencies(artifact)
+            ):
+                choices.add(f"{source}/{artifact_name}")
+    return sorted(choices)
+
+
+def first_timestamp_for_variable(
+    loaded_artifacts: dict[tuple[str, str], dict[str, Any]],
+    source: str,
+    variable_name: str,
+) -> str:
+    """Find the earliest timestamp available for a source/artifact variable."""
+    if " / " not in variable_name:
+        return "—"
+    artifact_name, display_name = variable_name.split(" / ", maxsplit=1)
+    candidates: list[tuple[float, str]] = []
+    for (artifact_source, _filepath), artifacts in loaded_artifacts.items():
+        if artifact_source != source or artifact_name not in artifacts:
+            continue
+        artifact = artifacts[artifact_name]
+        if not isinstance(artifact, pd.DataFrame):
+            continue
+        matching_columns = [
+            column for column in artifact.columns if _variable_name(column) == display_name
+        ]
+        for column in matching_columns:
+            times = _time_values(artifact)
+            if times is None:
+                continue
+            times = times[artifact[column].notna()].dropna()
+            if not len(times):
+                continue
+            # Data may not be sorted by time; report the earliest timestamp.
+            value = times.min()
+            if pd.api.types.is_datetime64_any_dtype(times.dtype):
+                timestamp = pd.Timestamp(value)
+                candidates.append((timestamp.timestamp(), timestamp.isoformat(sep=" ", timespec="milliseconds")))
+            else:
+                numeric = pd.to_numeric(pd.Series(times), errors="coerce").dropna()
+                if not len(numeric):
+                    continue
+                first = float(numeric.iloc[0])
+                if first > 100_000_000:
+                    timestamp = pd.to_datetime(first, unit="s")
+                    candidates.append((first, timestamp.isoformat(sep=" ", timespec="seconds")))
+                else:
+                    candidates.append((first, f"{first:g}"))
+    return min(candidates)[1] if candidates else "—"
 
 
 class LoadButton(tk.Canvas):
@@ -353,6 +459,10 @@ class HarmonizeWindow(tk.Toplevel):
         self.geometry("1280x680")
         self.minsize(900, 460)
         self.selected_variables: set[tuple[str, str]] = set()
+        self._file_sort_column: str | None = None
+        self._file_sort_reverse = False
+        self._variable_sort_column: str | None = None
+        self._variable_sort_reverse = False
 
         panes = ttk.Panedwindow(self, orient=tk.HORIZONTAL)
         panes.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -379,23 +489,60 @@ class HarmonizeWindow(tk.Toplevel):
 
         tree_frame = ttk.Frame(frame)
         tree_frame.pack(fill=tk.BOTH, expand=True)
-        files = ttk.Treeview(
+        self.files_tree = ttk.Treeview(
             tree_frame,
-            columns=("source", "filepath"),
+            columns=("subject", "session", "source", "filepath"),
             show="headings",
             selectmode="browse",
         )
-        files.heading("source", text="source")
-        files.heading("filepath", text="filepath")
-        files.column("source", width=95, minwidth=80, stretch=False)
-        files.column("filepath", width=320, minwidth=200, stretch=True)
-        scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=files.yview)
-        files.configure(yscrollcommand=scrollbar.set)
-        files.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.files_tree.column("subject", width=90, minwidth=75, stretch=False)
+        self.files_tree.column("session", width=105, minwidth=85, stretch=False)
+        self.files_tree.column("source", width=95, minwidth=80, stretch=False)
+        self.files_tree.column("filepath", width=270, minwidth=180, stretch=True)
+        scrollbar = ttk.Scrollbar(
+            tree_frame, orient=tk.VERTICAL, command=self.files_tree.yview
+        )
+        self.files_tree.configure(yscrollcommand=scrollbar.set)
+        self.files_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._render_files()
 
-        for source, filepath in self.app.loaded_file_rows():
-            files.insert("", tk.END, values=(source, filepath))
+    def _render_files(self) -> None:
+        columns = ("subject", "session", "source", "filepath")
+        labels = {
+            "subject": "Subject",
+            "session": "Session",
+            "source": "Source",
+            "filepath": "File",
+        }
+        for column in columns:
+            label = labels[column]
+            if column == self._file_sort_column:
+                label += " ▼" if self._file_sort_reverse else " ▲"
+            self.files_tree.heading(
+                column,
+                text=label,
+                command=lambda sort_column=column: self._sort_files(sort_column),
+            )
+
+        rows = self.app.loaded_file_rows()
+        if self._file_sort_column is not None:
+            column_index = columns.index(self._file_sort_column)
+            rows.sort(
+                key=lambda row: row[column_index].casefold(),
+                reverse=self._file_sort_reverse,
+            )
+        self.files_tree.delete(*self.files_tree.get_children())
+        for row in rows:
+            self.files_tree.insert("", tk.END, values=row)
+
+    def _sort_files(self, column: str) -> None:
+        if column == self._file_sort_column:
+            self._file_sort_reverse = not self._file_sort_reverse
+        else:
+            self._file_sort_column = column
+            self._file_sort_reverse = False
+        self._render_files()
 
     def _build_variables_pane(self, panes: ttk.Panedwindow) -> None:
         frame = ttk.Frame(panes, padding=8)
@@ -414,15 +561,13 @@ class HarmonizeWindow(tk.Toplevel):
         tree_frame.pack(fill=tk.BOTH, expand=True)
         self.variable_tree = ttk.Treeview(
             tree_frame,
-            columns=("include", "sampling"),
+            columns=("variable", "sampling", "first_timestamp"),
             show="tree headings",
         )
-        self.variable_tree.heading("#0", text="Source / variable")
-        self.variable_tree.heading("include", text="Include")
-        self.variable_tree.heading("sampling", text="Sampling")
-        self.variable_tree.column("#0", width=245, minwidth=170)
-        self.variable_tree.column("include", width=65, minwidth=65, anchor=tk.CENTER)
+        self.variable_tree.column("#0", width=65, minwidth=65, anchor=tk.CENTER, stretch=False)
+        self.variable_tree.column("variable", width=245, minwidth=170)
         self.variable_tree.column("sampling", width=115, minwidth=100, anchor=tk.E)
+        self.variable_tree.column("first_timestamp", width=185, minwidth=150, anchor=tk.E)
         scrollbar = ttk.Scrollbar(
             tree_frame, orient=tk.VERTICAL, command=self.variable_tree.yview
         )
@@ -430,19 +575,88 @@ class HarmonizeWindow(tk.Toplevel):
         self.variable_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        for source, variables in sorted(self.app.extracted.items()):
-            source_item = self.variable_tree.insert("", tk.END, text=source, open=True)
-            for variable, files in sorted(variables.items()):
+        self.selected_variables.update(
+            (source, variable)
+            for source, variables in self.app.extracted.items()
+            for variable in variables
+        )
+        self._render_variables()
+        self.variable_tree.bind("<Button-1>", self._toggle_variable)
+
+    def _render_variables(self) -> None:
+        labels = {
+            "#0": "Include",
+            "variable": "Source / variable",
+            "sampling": "Sampling",
+            "first_timestamp": "First timestamp",
+        }
+        for column, label in labels.items():
+            if column == self._variable_sort_column:
+                label += " ▼" if self._variable_sort_reverse else " ▲"
+            self.variable_tree.heading(
+                column,
+                text=label,
+                command=lambda sort_column=column: self._sort_variables(sort_column),
+            )
+
+        self.variable_tree.delete(*self.variable_tree.get_children())
+        source_rows = sorted(
+            self.app.extracted.items(),
+            reverse=(
+                self._variable_sort_column == "variable"
+                and self._variable_sort_reverse
+            ),
+        )
+        for source, variables in source_rows:
+            source_item = self.variable_tree.insert(
+                "", tk.END, text="", values=(source, "", ""), open=True
+            )
+            variable_rows = []
+            for variable, files in variables.items():
                 key = (source, variable)
-                self.selected_variables.add(key)
+                sampling = self.app._display_sampling(
+                    frequency_summary(set(files.values()))
+                )
+                first_timestamp = first_timestamp_for_variable(
+                    self.app.loaded_artifacts, source, variable
+                )
+                variable_rows.append((variable, files, sampling, first_timestamp))
+
+            if self._variable_sort_column is not None:
+                column = self._variable_sort_column
+                if column == "#0":
+                    sort_key = lambda row: (source, row[0]) in self.selected_variables
+                elif column == "variable":
+                    sort_key = lambda row: row[0].casefold()
+                elif column == "sampling":
+                    sort_key = lambda row: row[2].casefold()
+                else:
+                    sort_key = lambda row: row[3]
+                variable_rows.sort(key=sort_key, reverse=self._variable_sort_reverse)
+            else:
+                variable_rows.sort(key=lambda row: row[0].casefold())
+
+            for variable, _files, sampling, first_timestamp in variable_rows:
+                key = (source, variable)
                 self.variable_tree.insert(
                     source_item,
                     tk.END,
-                    text=variable,
-                    values=("✓", self.app._display_sampling(frequency_summary(set(files.values())))),
+                    text="✓" if key in self.selected_variables else "☐",
+                    values=(
+                        variable,
+                        sampling,
+                        first_timestamp,
+                    ),
                     tags=(f"{source}\x1f{variable}",),
                 )
-        self.variable_tree.bind("<Button-1>", self._toggle_variable)
+
+    def _sort_variables(self, column: str) -> None:
+        if column == self._variable_sort_column:
+            self._variable_sort_reverse = not self._variable_sort_reverse
+        else:
+            self._variable_sort_column = column
+            self._variable_sort_reverse = False
+        self._render_variables()
 
     def _build_options_pane(self, panes: ttk.Panedwindow) -> None:
         frame = ttk.Frame(panes, padding=12)
@@ -453,11 +667,7 @@ class HarmonizeWindow(tk.Toplevel):
 
         ttk.Label(frame, text="Which time scale?").pack(anchor=tk.W)
         time_scale_options = ["Automatic"]
-        time_scale_options.extend(
-            f"{source} / {variable}"
-            for source, variable in sorted(self.selected_variables)
-            if not self._is_session_variable(source, variable)
-        )
+        time_scale_options.extend(time_scale_choices(self.app.loaded_artifacts))
         self.time_scale = tk.StringVar(value=time_scale_options[0])
         ttk.Combobox(
             frame,
@@ -486,27 +696,43 @@ class HarmonizeWindow(tk.Toplevel):
             variable=self.fit_method,
         ).pack(anchor=tk.W, pady=(2, 18))
 
+        warning = ttk.Label(
+            frame,
+            text=(
+                "⚠ Experimental alignment: datasets are currently linked by "
+                "aligning their first timestamp only when Subject and Session "
+                "match. This is "
+                "probably not a good idea, but is being used to get the pipeline "
+                "working."
+            ),
+            wraplength=270,
+            justify=tk.LEFT,
+            foreground="#9a3412",
+        )
+        warning.pack(anchor=tk.W, fill=tk.X, pady=(0, 16))
+
         ttk.Label(frame, text="Combine datasets?").pack(anchor=tk.W)
         self.combine_datasets = tk.StringVar(value="combined")
-        ttk.Radiobutton(
-            frame,
-            text="One harmonized dataset",
-            value="combined",
-            variable=self.combine_datasets,
-        ).pack(anchor=tk.W, pady=(4, 0))
-        ttk.Radiobutton(
-            frame,
-            text="One dataset per input file",
-            value="per_file",
-            variable=self.combine_datasets,
-        ).pack(anchor=tk.W, pady=(2, 0))
+        combine_options = (
+            ("One harmonized dataset", "combined"),
+            ("One dataset per session", "per_session"),
+            ("One dataset per participant", "per_participant"),
+            ("One dataset per source", "per_source"),
+        )
+        for index, (label, value) in enumerate(combine_options):
+            ttk.Radiobutton(
+                frame,
+                text=label,
+                value=value,
+                variable=self.combine_datasets,
+            ).pack(anchor=tk.W, pady=(4 if index == 0 else 2, 0))
 
     def _toggle_variable(self, event: tk.Event) -> str | None:
         if self.variable_tree.identify_region(event.x, event.y) != "cell":
             return None
         item = self.variable_tree.identify_row(event.y)
         column = self.variable_tree.identify_column(event.x)
-        if not item or column != "#1":
+        if not item or column != "#0":
             return None
         tags = self.variable_tree.item(item, "tags")
         if not tags:
@@ -515,16 +741,10 @@ class HarmonizeWindow(tk.Toplevel):
         key = (source, variable)
         if key in self.selected_variables:
             self.selected_variables.remove(key)
-            self.variable_tree.set(item, "include", "☐")
         else:
             self.selected_variables.add(key)
-            self.variable_tree.set(item, "include", "✓")
+        self._render_variables()
         return "break"
-
-    def _is_session_variable(self, source: str, variable: str) -> bool:
-        frequencies = self.app.extracted[source][variable].values()
-        return all(frequency == "session" for frequency in frequencies)
-
 
 class HarmonizeGUI(tk.Tk):
     """Load configurations, run source loaders, and inspect their artifacts."""
@@ -541,6 +761,8 @@ class HarmonizeGUI(tk.Tk):
         # source -> variable -> configured file path -> sample frequency
         self.extracted: dict[str, dict[str, dict[str, str]]] = {}
         self.loaded_artifacts: dict[tuple[str, str], dict[str, Any]] = {}
+        # (source, filepath) -> (subject, session)
+        self.dataset_entities: dict[tuple[str, str], tuple[str, str]] = {}
         self._cell_editor: ttk.Entry | None = None
         self._load_buttons: dict[str, LoadButton] = {}
         self._loaded_files: set[tuple[str, str]] = set()
@@ -594,9 +816,9 @@ class HarmonizeGUI(tk.Tk):
         toolbar = ttk.Frame(self, padding=(10, 10, 10, 6))
         toolbar.pack(fill=tk.X)
         self._add_files_menu = tk.Menu(toolbar, tearoff=False)
-        self._add_files_menu.add_command(label="Choose files…", command=self.add_files)
-        self._add_files_menu.add_command(label="Choose folder…", command=self.add_folder)
-        self._add_files_button = ttk.Menubutton(toolbar, text="Add files")
+        self._add_files_menu.add_command(label="Files…", command=self.add_files)
+        self._add_files_menu.add_command(label="Folder…", command=self.add_folder)
+        self._add_files_button = ttk.Menubutton(toolbar, text="Add data…")
         self._add_files_button.configure(menu=self._add_files_menu)
         self._add_files_button.pack(side=tk.LEFT)
         ttk.Button(toolbar, text="Remove selected", command=self.remove_selected).pack(
@@ -786,9 +1008,45 @@ class HarmonizeGUI(tk.Tk):
         row = [""] * len(self.columns)
         if "enabled" in self.columns:
             row[self.columns.index("enabled")] = "true"
+        subject, session = infer_subject_session(filename)
+        if "subject" in self.columns:
+            row[self.columns.index("subject")] = subject
+        if "session" in self.columns:
+            row[self.columns.index("session")] = session
         row[self.columns.index("source")] = infer_source(filename)
         row[self.columns.index("filepath")] = configuration_filepath(filename)
         return row
+
+    def _ensure_entity_columns(self) -> None:
+        """Upgrade older configurations with editable subject/session columns."""
+        if "subject" in self.columns and "session" in self.columns:
+            return
+
+        old_columns = list(self.columns)
+        row_dicts = [dict(zip(old_columns, row)) for row in self.rows]
+        remaining = [
+            column for column in old_columns if column not in {"subject", "session"}
+        ]
+        insertion_index = 1 if remaining and remaining[0] == "enabled" else 0
+        self.columns = [
+            *remaining[:insertion_index],
+            "subject",
+            "session",
+            *remaining[insertion_index:],
+        ]
+
+        upgraded_rows: list[list[str]] = []
+        for row in row_dicts:
+            subject, session = infer_subject_session(row.get("filepath", ""))
+            subject = row.get("subject") or row.get("participant") or subject
+            session = row.get("session") or session
+            upgraded = {
+                **row,
+                "subject": subject,
+                "session": session,
+            }
+            upgraded_rows.append([upgraded.get(column, "") for column in self.columns])
+        self.rows = upgraded_rows
 
     def load_configuration(self) -> None:
         filename = filedialog.askopenfilename(
@@ -819,6 +1077,7 @@ class HarmonizeGUI(tk.Tk):
         self.columns = contents[0]
         width = len(self.columns)
         self.rows = [(row + [""] * width)[:width] for row in contents[1:]]
+        self._ensure_entity_columns()
         self.config_path = path
         self._sort_column = None
         self._sort_reverse = False
@@ -1180,8 +1439,13 @@ class HarmonizeGUI(tk.Tk):
 
         source_key = source.lower()
         file_key = configuration_filepath(path)
-        self._loaded_files.add((source_key, file_key))
-        self.loaded_artifacts[(source_key, file_key)] = artifacts
+        dataset_key = (source_key, file_key)
+        subject, session = infer_subject_session(path)
+        subject = row.get("subject", "").strip() or subject
+        session = row.get("session", "").strip() or session
+        self._loaded_files.add(dataset_key)
+        self.loaded_artifacts[dataset_key] = artifacts
+        self.dataset_entities[dataset_key] = (subject, session)
         extracted_for_source = self.extracted.setdefault(source_key, {})
         for variable, frequency in extracted_variables(artifacts):
             extracted_for_source.setdefault(variable, {})[file_key] = frequency
@@ -1196,6 +1460,7 @@ class HarmonizeGUI(tk.Tk):
     def _clear_loaded_sources(self) -> None:
         self.extracted.clear()
         self.loaded_artifacts.clear()
+        self.dataset_entities.clear()
         self._loaded_files.clear()
         if self._viewer_frame is not None:
             self.panes.forget(self._viewer_frame)
@@ -1279,17 +1544,31 @@ class HarmonizeGUI(tk.Tk):
                 configured.append(file_key)
         return configured
 
-    def loaded_file_rows(self) -> list[tuple[str, str]]:
-        """Return loaded source files in the configuration viewer's current order."""
-        rows: list[tuple[str, str]] = []
+    def loaded_file_rows(self) -> list[tuple[str, str, str, str]]:
+        """Return loaded files and entities in configuration-viewer order."""
+        rows: list[tuple[str, str, str, str]] = []
+        included: set[tuple[str, str]] = set()
         for index, row in enumerate(self.rows):
-            source, file_key = self._row_load_key(index)
-            if (source, file_key) in self.loaded_artifacts:
-                rows.append((source, file_key))
+            dataset_key = self._row_load_key(index)
+            if dataset_key in self.loaded_artifacts:
+                subject, session = self.dataset_entities.get(
+                    dataset_key, ("unknown", "unknown")
+                )
+                rows.append((subject, session, *dataset_key))
+                included.add(dataset_key)
 
-        extras = sorted(set(self.loaded_artifacts) - set(rows))
-        rows.extend(extras)
+        for dataset_key in sorted(set(self.loaded_artifacts) - included):
+            subject, session = self.dataset_entities.get(
+                dataset_key, ("unknown", "unknown")
+            )
+            rows.append((subject, session, *dataset_key))
         return rows
+
+    def loaded_session_groups(
+        self,
+    ) -> dict[tuple[str, str], list[tuple[str, str]]]:
+        """Return the exact groups within which temporal alignment is allowed."""
+        return session_alignment_groups(self.dataset_entities)
 
     def _row_load_key(self, row_index: int) -> tuple[str, str]:
         """Return the normalized source/file identity for a configuration row."""
@@ -1332,6 +1611,15 @@ class HarmonizeGUI(tk.Tk):
                 return
             row_index = self.table.index(item)
             self.rows[row_index][column_index] = editor.get()
+            if column in {"subject", "session"}:
+                dataset_key = self._row_load_key(row_index)
+                if dataset_key in self.loaded_artifacts:
+                    row = dict(zip(self.columns, self.rows[row_index]))
+                    inferred = infer_subject_session(row.get("filepath", ""))
+                    self.dataset_entities[dataset_key] = (
+                        row.get("subject", "").strip() or inferred[0],
+                        row.get("session", "").strip() or inferred[1],
+                    )
             self._close_cell_editor()
             self._render_table()
 
