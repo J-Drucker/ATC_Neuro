@@ -4,10 +4,50 @@ import json
 from os import mkdir
 from os.path import dirname, join
 
-filename_ufa = '2026-07-23_150320-KAAC-5_SCENARIO_ LOCAL.json'
+
+
+#______________________________________________________________#
 
 dir_root = dirname(dirname(__file__))
-filepath_ufa = join(dir_root,'data','UFA_Data',filename_ufa)
+
+
+
+def load_varjo(filepath):
+    # Open the data file
+    with open(filepath, "r") as f:
+        data_raw = pd.read_csv(f)
+
+    # Drop the extraneous columns
+    df = data_raw.drop(columns=[col for col in data_raw.columns if col in [
+        'raw_timestamp','relative_to_unix_epoch_timestamp',
+        'relative_to_video_first_frame_timestamp','REMOVED_left_pupil_size','REMOVED_right_pupil_size'
+    ]])
+
+    # Use timestamp (UNIX) and frame number (Varjo) as the index
+    df['timestamp'] = pd.to_datetime(data_raw['relative_to_unix_epoch_timestamp'], unit='ns')
+    df.set_index(['timestamp','frame_number'], inplace=True)
+
+    # The variables fall into three categories: gaze (where you're looking), pupilometry (pupil and iris diameter), and eye openness.
+    # We'll call these "gaze", "pupil", and "blink" for clarity
+    def assign_category_to_variable(var):
+        if ('gaze' in var):
+            return 'gaze'
+        elif ('pupil' in var) or ('iris' in var):
+            return 'pupil'
+        elif 'openness' in var:
+            return 'blink'
+        else:
+            return 'gaze'
+
+    # The columns are just variable names now. Add these category labels and sort by them
+    df.columns = pd.MultiIndex.from_arrays((
+        [assign_category_to_variable(col) for col in df.columns],
+        df.columns
+    ), names=['category','variable'])
+    df = df.sort_index(level='category', axis=1)
+
+    # Return in a dictionary just in case we decide to make things more complicated at some point
+    return {'eye_tracking':df}
 
 def load_ufa(filepath):
     
@@ -84,8 +124,6 @@ def load_ufa(filepath):
                             )
             )
         
-                
-        # data['events'].append(pd.concat(events, axis=0))
     data['aircraft'] = pd.concat(data['aircraft'], axis=0)
     data['events'] = pd.concat(data['events'], axis=0).set_index('time', append=True)
 
