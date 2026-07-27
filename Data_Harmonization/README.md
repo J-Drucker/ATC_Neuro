@@ -1,14 +1,3 @@
-Metadata-Version: 2.4
-Name: atc-harmonize
-Version: 0.1.0
-Summary: Utilities for harmonizing ATC research data.
-Requires-Python: >=3.10
-Description-Content-Type: text/markdown
-Requires-Dist: numpy>=1.24
-Requires-Dist: pandas>=2.0
-Provides-Extra: dev
-Requires-Dist: pytest>=8; extra == "dev"
-
 # Harmonize
 
 Utilities for loading and harmonizing ATC research data.
