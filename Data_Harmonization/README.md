@@ -7,20 +7,18 @@ Utilities for loading and harmonizing ATC research data.
 From this directory:
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e .
 ```
 
 ## Use
 
-```python
-from harmonize import load_ufa
-
-data = load_ufa("data/UFA_Data/example.json")
+```bash
+python gui.py
 ```
 
 ## Configuration editor
 
-Launch the CSV configuration editor after installing the package:
+Or launch the CSV configuration editor after installing the package:
 
 ```bash
 harmonize-gui
