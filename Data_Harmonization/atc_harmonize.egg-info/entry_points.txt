@@ -1,0 +1,2 @@
+[console_scripts]
+harmonize-gui = harmonize.gui:main
