@@ -1067,7 +1067,7 @@ class HarmonizeGUI(tk.Tk):
         style = ttk.Style(self)
         font_name = style.lookup("Treeview", "font") or "TkDefaultFont"
         try:
-            return tkfont.nametofont(font_name, root=self)
+            return tkfont.Font(self, name=font_name, exists=True)
         except tk.TclError:
             return tkfont.Font(root=self, family="Helvetica", size=13)
 
